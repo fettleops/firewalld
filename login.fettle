@@ -1,0 +1,300 @@
+/* The check that keeps a host in reach: whether the firewall's permanent
+   configuration, with a change made to it, still lets in the SSH login the
+   change arrives by. Every change of this package runs it first, so a rule
+   that would lock the login out is refused before anything is touched.
+
+   It is Python, which firewalld is written in, so it is there wherever
+   firewalld is; `admit` (script.fettle) runs it with the interpreter
+   `firewall-cmd` itself names.
+
+   Its arguments are the daemon's state (0 when it runs, as
+   `firewall-cmd --state` exits), the way to judge, the zone, and the
+   changes, each as `name=value`. `change` refuses what would close a login
+   that is open now; `load` refuses a configuration that does not let the
+   login in, for before the daemon starts or reloads.
+
+   The login's addresses and port are those of `SSH_CONNECTION`, which sshd
+   sets for the session: `sudo` drops it from the environment, so it is read
+   from the processes above this one. With none, no login depends on the
+   firewall and nothing is refused.
+
+   A login belongs to the zone of its source address, else to the zone of the
+   interface that reaches it, else to the default zone. It is let in there by
+   the zone's target, a port, a service, a protocol or a rich rule; a
+   `reject`, a `drop` or a port forward of its port shuts it out. Policies and
+   rules on hardware addresses are not read.
+   */
+private val loginCheck = """
+  import copy, ipaddress, os, shlex, subprocess, sys
+
+  state, mode, zone = sys.argv[1:4]
+  changes = [c.partition("=")[::2] for c in sys.argv[4:]]
+  permanent = ["firewall-cmd", "--permanent"]
+  if state != "0":
+      permanent = ["firewall-offline-cmd"]
+
+
+  def run(args):
+      r = subprocess.run(args, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, universal_newlines=True)
+      return r.stdout.strip() if r.returncode == 0 else ""
+
+
+  def login():
+      pid = os.getpid()
+      while pid > 0:
+          try:
+              with open("/proc/%d/environ" % pid, "rb") as f:
+                  env = f.read().decode(errors="replace").split(chr(0))
+          except OSError:
+              env = []
+          for e in env:
+              words = e.partition("SSH_CONNECTION=")[2].split()
+              if e.startswith("SSH_CONNECTION=") and len(words) == 4:
+                  return words
+          try:
+              with open("/proc/%d/stat" % pid) as f:
+                  pid = int(f.read().rsplit(")", 1)[1].split()[1])
+          except OSError:
+              return None
+      return None
+
+
+  def address(text):
+      a = ipaddress.ip_address(text.split("%")[0])
+      return getattr(a, "ipv4_mapped", None) or a
+
+
+  found = login()
+  if not found:
+      sys.exit(0)
+  client, port = address(found[0]), int(found[3])
+  server = address(found[2])
+
+
+  def read_zones():
+      zones, name, key = {}, None, None
+      for line in run(permanent + ["--list-all-zones"]).splitlines():
+          if not line.strip():
+              continue
+          if not line[0].isspace():
+              name = line.split()[0]
+              zones[name] = {}
+          elif line.startswith("  ") and ":" in line:
+              key, _, value = line.strip().partition(":")
+              value = value.strip()
+              zones[name][key] = [value] if key == "target" else value.split()
+          else:
+              zones[name].setdefault(key, []).append(line.strip())
+      return zones
+
+
+  def network(text):
+      # The prefix length of the match, or None: the longest one decides.
+      if text.startswith("ipset:"):
+          entries = run(permanent + ["--ipset=" + text[6:], "--get-entries"])
+          sizes = [network(e) for e in entries.split()]
+          return max([s for s in sizes if s is not None], default=None)
+      try:
+          n = ipaddress.ip_network(text, strict=False)
+      except ValueError:
+          return None
+      return n.prefixlen if client in n else None
+
+
+  def port_in(text):
+      ports, _, protocol = text.partition("/")
+      low, _, high = ports.partition("-")
+      return protocol == "tcp" and int(low) <= port <= int(high or low)
+
+
+  known = {}
+
+
+  def service_open(name, seen=()):
+      if name in seen:
+          return False
+      if name not in known:
+          info = {}
+          out = run(permanent + ["--info-service=" + name])
+          for line in out.splitlines()[1:]:
+              key, _, value = line.strip().partition(":")
+              info[key] = value.split()
+          known[name] = info
+      info = known[name]
+      return (any(port_in(p) for p in info.get("ports", []))
+              or "tcp" in info.get("protocols", [])
+              or any(service_open(i, seen + (name,))
+                     for i in info.get("includes", [])))
+
+
+  def forwards(text):
+      parts = dict(p.split("=", 1) for p in text.split(":", 3) if "=" in p)
+      return port_in(parts.get("port", "0") + "/" + parts.get("proto", ""))
+
+
+  def rich(text):
+      # (priority, whether it lets in) where the rule decides this login.
+      words = shlex.split(text)
+      priority, section, fields, negated = 0, "", {}, set()
+      for w in words[1:]:
+          key, eq, value = w.partition("=")
+          if not eq and w.upper() == "NOT":
+              negated.add(section)
+          elif not eq:
+              section = w
+              fields[section] = {}
+          elif section == "" and key == "priority":
+              priority = int(value)
+          elif section == "" and key == "family":
+              if value != "ipv%d" % client.version:
+                  return None
+          else:
+              if key.upper() == "NOT":
+                  negated.add(section)
+              fields[section][key] = value
+      for section, who in (("source", client), ("destination", server)):
+          if section not in fields:
+              continue
+          f = fields[section]
+          if "address" in f:
+              hit = who in ipaddress.ip_network(f["address"], strict=False)
+          elif "ipset" in f and section == "source":
+              hit = network("ipset:" + f["ipset"]) is not None
+          else:
+              return None
+          if hit == (section in negated):
+              return None
+      if "forward-port" in fields:
+          f = fields["forward-port"]
+          if port_in(f.get("port", "0") + "/" + f.get("protocol", "")):
+              return (priority, False)
+          return None
+      if "port" in fields:
+          f = fields["port"]
+          if not port_in(f.get("port", "0") + "/" + f.get("protocol", "")):
+              return None
+      elif "service" in fields:
+          if not service_open(fields["service"].get("name", "")):
+              return None
+      elif "protocol" in fields:
+          if fields["protocol"].get("value") != "tcp":
+              return None
+      elif {"icmp-block", "icmp-type", "masquerade", "source-port",
+            "tcp-mss-clamp"} & set(fields):
+          return None
+      if "accept" in fields:
+          return (priority, True)
+      if "reject" in fields or "drop" in fields:
+          return (priority, False)
+      return None
+
+
+  route = run(["ip", "-o", "route", "get", str(client)]).split()
+  device = route[route.index("dev") + 1] if "dev" in route else ""
+  if device == "lo":
+      # firewalld lets in what comes over the loopback, a tunnel's end here.
+      sys.exit(0)
+  if device == "lo":
+      # firewalld lets in what comes over the loopback, a tunnel's end here.
+      sys.exit(0)
+  bound = ""
+  if state == "0" and device:
+      bound = run(["firewall-cmd", "--get-zone-of-interface=" + device])
+      if bound == run(["firewall-cmd", "--get-default-zone"]):
+          bound = ""
+
+
+  def zone_of(conf):
+      best = None
+      for name, z in conf["zones"].items():
+          for s in z.get("sources", []):
+              size = network(s)
+              if size is not None and (best is None or size > best[0]):
+                  best = (size, name)
+      if best:
+          return best[1]
+      for name, z in conf["zones"].items():
+          if device in z.get("interfaces", []):
+              return name
+      return conf["bound"] or conf["default"]
+
+
+  def is_open(conf):
+      known.clear()
+      known.update(conf["services"])
+      z = conf["zones"].get(zone_of(conf), {})
+      if any(forwards(f) for f in z.get("forward-ports", [])):
+          return False
+      rules = [r for r in map(rich, z.get("rich rules", [])) if r]
+      # At one priority what shuts out is asked before what lets in.
+      rules.sort()
+      for priority, allows in rules:
+          if priority < 0 or priority == 0 and not allows:
+              return allows
+      if (any(port_in(p) for p in z.get("ports", []))
+              or "tcp" in z.get("protocols", [])
+              or any(allows for priority, allows in rules if priority == 0)
+              or any(service_open(s) for s in
+                     sorted(z.get("services", []), key=lambda s: s != "ssh"))):
+          return True
+      for priority, allows in rules:
+          if priority > 0:
+              return allows
+      return z.get("target", ["default"])[0] == "ACCEPT"
+
+
+  lists = {"service": "services", "port": "ports", "protocol": "protocols",
+           "source": "sources", "interface": "interfaces",
+           "rich-rule": "rich rules", "forward-port": "forward-ports"}
+
+
+  def same(kind, a, b):
+      if kind == "rich-rule":
+          return sorted(shlex.split(a)) == sorted(shlex.split(b))
+      return a == b
+
+
+  def change(conf, name, value):
+      z = conf["zones"].setdefault(zone, {})
+      verb, _, kind = name.partition("-")
+      if name == "default-zone":
+          conf["default"] = value
+      elif name == "target":
+          z["target"] = [value]
+      elif name == "delete-zone":
+          del conf["zones"][zone]
+      elif name == "service":
+          fields = value.split("|")
+          keys = ("ports", "protocols", "includes")
+          conf["services"][fields[0]] = dict(
+              zip(keys, [f.split() for f in fields[1:]]))
+      elif kind in lists:
+          if kind == "interface" and value == device:
+              conf["bound"] = ""
+          if kind in ("source", "interface"):
+              holders = conf["zones"].values()
+          else:
+              holders = [z]
+          for h in holders:
+              h[lists[kind]] = [v for v in h.get(lists[kind], [])
+                                if not same(kind, v, value)]
+          if verb != "remove":
+              z[lists[kind]].append(value)
+
+
+  before = {"zones": read_zones(), "services": {}, "bound": bound,
+            "default": run(permanent[:1] + ["--get-default-zone"])}
+  if not before["zones"]:
+      sys.exit("refused: firewalld cannot read its permanent configuration, "
+               "so it cannot be told whether this SSH login stays open")
+  after = copy.deepcopy(before)
+  for name, value in changes:
+      change(after, name, value)
+  if is_open(after) or mode == "change" and not is_open(before):
+      sys.exit(0)
+  what = "would close" if mode == "change" else "does not open"
+  sys.exit("refused: the declared firewall %s port %d to this SSH login, "
+           "from %s in zone %s; allow it there first"
+           % (what, port, client, zone_of(after) or "(none)"))
+  """

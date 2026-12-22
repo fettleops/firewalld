@@ -1,0 +1,454 @@
+/* firewalld, the firewall of Fedora and the RHEL family, as resource kinds:
+   the services, ports, sources, interfaces, rich rules, masquerading and
+   port forwards of a zone, the zones and services themselves, and the
+   default zone.
+
+   firewalld keeps two configurations, the running one and the permanent one
+   it loads at start. Each probe reads both, and each change makes both as
+   declared, so a rule in only one of them shows in the plan, and nothing is
+   lost at a reload or a reboot. While the daemon is stopped only the
+   permanent one is there, and `firewall-offline-cmd` reads and writes it:
+   rules may be declared before the service is started, and are in force from
+   its first moment.
+
+   On a host without firewalld yet the plan waits for the
+   `package "firewalld"` declared before, and probes again once that is
+   installed. Before a change is made, it is checked against the SSH login
+   it arrives by (login.fettle), and refused where it would lock that out.
+   */
+
+/* A service let in through a zone, titled by firewalld's name for it
+   (`https`; `firewall-cmd --get-services` lists them).
+   */
+kind allowService(name: string, key zone: ref zone = "public")
+  probe = asked(zone, "service=$name")
+  val at = place(probe.stdout, probe.stderr)
+  ok = at is Both
+  exists = !(at is Nowhere)
+  apply = changed(zone, ["add-service=$name"])
+  remove = changed(zone, ["remove-service=$name"])
+  show = shown(at, "allow")
+
+// A port or a range of ports, as firewalld writes it: `8080-8090/tcp`.
+private val portForm = re"^\d+(-\d+)?/(tcp|udp|sctp|dccp)$"
+
+private portOf(text: string) -> string =
+  if text.matches(portForm) then text
+  else fail "a port is `443/tcp` or `8080-8090/udp`, not `$text`"
+
+// The first and the last port of `8080-8090/tcp`.
+private bounds(port: string) -> (int, int) =
+  boundsOf(port.split("/").get(0).orElse("").split("-"))
+
+private boundsOf(ends: [string]) -> (int, int) =
+  (ends.get(0).orElse("0").toInt(), ends.get(-1).orElse("0").toInt())
+
+/* Whether one of the `open` ports takes in all of `port`. firewalld joins
+   ports into ranges as they are added, so `8081/tcp` may be there as part
+   of `8080-8090/tcp`.
+   */
+private covered(open: string, port: string) -> bool =
+  open.split(" ").filter(o -> within(o, port)).length() > 0
+
+private within(open: string, port: string) -> bool = open.matches(portForm)
+  && sameProtocol(open, port)
+  && spans(bounds(open), bounds(port))
+
+private sameProtocol(a: string, b: string) -> bool =
+  a.split("/").get(1) == b.split("/").get(1)
+
+private spans(outer: (int, int), inner: (int, int)) -> bool = match outer
+  (low, high) -> match inner
+    (first, last) -> low <= first && last <= high
+
+/* A port or a range of ports let in through a zone (`443/tcp`,
+   `60000-61000/udp`).
+   */
+kind allowPort(port: string, key zone: ref zone = "public")
+  probe = sh"""
+    eval $prologue
+    open=$$(saved --zone=$zone --list-ports)
+    echo "saved $$open"
+    [ "$$state" != 0 ] || open=$$(firewall-cmd --zone=$zone --list-ports)
+    echo "running $$open"
+    """
+  val wanted = portOf(port)
+  val at = placeOf(
+    covered(tagged(probe.stdout, "saved").mkString(" "), wanted),
+    covered(tagged(probe.stdout, "running").mkString(" "), wanted),
+  )
+  ok = at is Both
+  exists = !(at is Nowhere)
+  apply = changed(zone, ["add-port=$wanted"])
+  remove = changed(zone, ["remove-port=$wanted"])
+  show = shown(at, "allow")
+
+/* A source address or network (`10.0.0.0/8`, `2001:db8::/32`, or an ipset
+   as `ipset:name`) whose traffic belongs to `zone`. A source belongs to one
+   zone, so one bound to another is moved.
+   */
+kind zoneSource(source: string, zone: ref zone)
+  probe = asked(zone, "source=$source")
+  val at = place(probe.stdout, probe.stderr)
+  ok = at is Both
+  exists = !(at is Nowhere)
+  apply = changed(zone, ["change-source=$source"])
+  remove = changed(zone, ["remove-source=$source"])
+  show = shown(at, "bind to zone $zone")
+
+/* A network interface whose traffic belongs to `zone`. An interface belongs
+   to one zone, so one bound to another is moved; one bound to none belongs
+   to the default zone.
+   */
+kind zoneInterface(interface: string, zone: ref zone)
+  probe = asked(zone, "interface=$interface")
+  val at = place(probe.stdout, probe.stderr)
+  ok = at is Both
+  exists = !(at is Nowhere)
+  apply = changed(zone, ["change-interface=$interface"])
+  remove = changed(zone, ["remove-interface=$interface"])
+  show = shown(at, "bind to zone $zone")
+
+/* A rule in firewalld's rich language, for what a service or a port alone
+   cannot say (see firewalld.richlanguage(5)):
+   `rule family=ipv4 source address=192.0.2.0/24 service name=ssh accept`.
+   firewalld reads the rule before it compares, so the order of its parts
+   and its quotes may differ from how it lists it.
+   */
+kind richRule(rule: string, key zone: ref zone = "public")
+  probe = asked(zone, "rich-rule=$rule")
+  val at = place(probe.stdout, probe.stderr)
+  ok = at is Both
+  exists = !(at is Nowhere)
+  apply = changed(zone, ["add-rich-rule=$rule"])
+  remove = changed(zone, ["remove-rich-rule=$rule"])
+  show = shown(at, "add")
+
+/* Masquerading in the zone of the title: what is routed out through it
+   leaves with the host's own address.
+   */
+kind masquerade(zone: string)
+  probe = asked(zone, "masquerade")
+  val at = place(probe.stdout, probe.stderr)
+  ok = at is Both
+  exists = !(at is Nowhere)
+  apply = changed(zone, ["add-masquerade"])
+  remove = changed(zone, ["remove-masquerade"])
+  show = shown(at, "turn on")
+
+/* Traffic to a port (`443/tcp`) of a zone, sent on to `toPort`, to the host
+   `toAddress`, or both. A port is forwarded to one place: a forward of it to
+   any other is taken away. Forwarding to another host needs `masquerade` in
+   the zone the traffic leaves by, unless that host routes its answers back
+   through this one.
+   */
+kind forwardPort(
+  port: string,
+  toPort: string = "",
+  toAddress: string = "",
+  key zone: ref zone = "public",
+)
+  probe = sh"""
+    eval $prologue
+    for f in $$(saved --zone=$zone --list-forward-ports); do
+      echo "saved $$f"
+      [ "$$state" = 0 ] || echo "running $$f"
+    done
+    [ "$$state" = 0 ] || exit 0
+    for f in $$(firewall-cmd --zone=$zone --list-forward-ports); do
+      echo "running $$f"
+    done
+    """
+  val from = "port=${portOf(port).replace("/", ":proto=")}:"
+  val wanted =
+    if toPort == "" && toAddress == ""
+      fail "a forward needs `toPort`, `toAddress` or both"
+    else
+      "${from}toport=$toPort:toaddr=$toAddress"
+  val permanent = tagged(probe.stdout, "saved").filter(f -> f.startsWith(from))
+  val running = tagged(probe.stdout, "running").filter(f -> f.startsWith(from))
+  val found = (permanent + running).unique()
+  ok = permanent == [wanted] && running == [wanted]
+  exists = found != []
+  apply = changed(
+    zone,
+    found.filter(f -> f != wanted).map(f -> "remove-forward-port=$f")
+      + ["add-forward-port=$wanted"],
+  )
+  remove = changed(zone, found.map(f -> "remove-forward-port=$f"))
+  val target = [toAddress, toPort].filter(t -> t != "").mkString(":")
+  show = shown(
+    placeOf(permanent == [wanted], running == [wanted]),
+    "forward to $target",
+  )
+
+/* The zone of every interface and source that is bound to none, in the
+   running configuration and in firewalld.conf. Put what lets SSH in into the
+   zone before it is made the default.
+   */
+kind defaultZone(zone: string)
+  probe = sh"""
+    eval $prologue
+    default=$$(firewall-offline-cmd --get-default-zone)
+    echo "saved $$default"
+    [ "$$state" != 0 ] || default=$$(firewall-cmd --get-default-zone)
+    echo "running $$default"
+    """
+  val permanent = tagged(probe.stdout, "saved").mkString("")
+  val running = tagged(probe.stdout, "running").mkString("")
+  ok = permanent == zone && running == zone
+  /* `firewall-cmd` leaves firewalld.conf alone when the running default is
+     the zone already, so the file is then written with the daemon's own
+     tool for it; that answers 16 where it holds the zone.
+     */
+  apply = sh"""
+    eval "$$(cat)"
+    admit change "" default-zone=$zone
+    if [ "$$state" = 0 ]; then
+      firewall-cmd --set-default-zone=$zone >/dev/null || exit
+    fi
+    [ "$$(firewall-offline-cmd --get-default-zone)" = $zone ] ||
+      firewall-offline-cmd --set-default-zone=$zone >/dev/null
+    """.stdin(library)
+  show = "${if running == zone then permanent else running} -> $zone"
+
+/* The value of a field, `ports` say, in what `--info-service` or
+   `--info-zone` prints, sorted: firewalld lists in the order things were
+   added.
+   */
+private field(lines: [string], name: string) -> [string] =
+  lines.filter(l -> l.trim().startsWith("$name:"))
+    .mkString("")
+    .replace("$name:", "")
+    .split(" ")
+    .filter(w -> w != "")
+    .sort()
+
+/* A zone, made if it is missing. `target` is what happens to traffic none of
+   its rules match: `default` (refused, but pings answered), `ACCEPT`, `DROP`
+   or `REJECT`.
+
+   firewalld takes a new zone or a new target into the running configuration
+   only by a reload, which keeps the connections that are open and drops
+   rules the permanent configuration does not hold. The resource reloads
+   when it changed something the daemon does not know yet. With
+   `reload = false` it manages the permanent configuration alone, and one
+   `loaded` after several such resources reloads once for all of them.
+   */
+kind zone(
+  name: string,
+  target: string = "default",
+  description: string? = none,
+  reload: bool = true,
+)
+  probe = sh"""
+    eval $prologue
+    echo "state $$state"
+    if target=$$(saved --zone=$name --get-target 2>/dev/null); then
+      echo "saved target: $$target"
+      echo "description $$(saved --zone=$name --get-description)"
+    fi
+    [ "$$state" = 0 ] || exit 0
+    firewall-cmd --info-zone=$name 2>/dev/null | while IFS= read -r line; do
+      echo "running $$line"
+    done
+    """
+  // `--info-zone` writes the target REJECT as `%%REJECT%%`.
+  val running = field(tagged(probe.stdout, "running"), "target").map(
+    t -> t.replace("%", ""),
+  )
+  val permanent = field(tagged(probe.stdout, "saved"), "target").map(
+    t -> t.replace("%", ""),
+  )
+  val described = tagged(probe.stdout, "description").mkString(" ").trim()
+  // `firewall-cmd` cannot set an empty one, so none leaves what there is.
+  val about = description.orElse(described)
+  val watched = reload && tagged(probe.stdout, "state") == ["0"]
+  ok = permanent == [target]
+    && described == about
+    && (!watched || running == [target])
+  exists = permanent != [] || watched && running != []
+  val steps = if permanent == [] then ["--new-zone=$name"] else []
+  val stale = if watched then "yes" else ""
+  apply = sh"""
+    eval "$$(cat)"
+    admit change $name target=$target
+    for step in $steps; do saved "$$step" >/dev/null || exit; done
+    saved --zone=$name --set-target=$target >/dev/null || exit
+    [ $about = $described ] ||
+      saved --zone=$name --set-description=$about >/dev/null || exit
+    [ -n $stale ] || exit 0
+    admit load $name && firewall-cmd --reload >/dev/null
+    """.stdin(library)
+  remove = sh"""
+    eval "$$(cat)"
+    admit change $name delete-zone
+    if saved --zone=$name --get-target >/dev/null 2>&1; then
+      saved --delete-zone=$name >/dev/null || exit
+    fi
+    [ -n $stale ] || exit 0
+    admit load $name && firewall-cmd --reload >/dev/null
+    """.stdin(library)
+  val now = (if running == [] then permanent else running).mkString("")
+  show =
+    if permanent == []
+      "create (target $target)"
+    else if now != target
+      "target $now -> $target"
+    else if permanent != [target] || watched && running != [target]
+      "make both configurations the same"
+    else
+      "describe as \"$about\""
+
+/* A service of the host's own, for `allowService` to name: the ports it
+   listens on, any protocols without ports (`gre`), and other services it
+   takes in. One firewalld ships may be named too, and then has exactly what
+   is declared. firewalld takes a changed definition into the running
+   configuration only by a reload; `reload` is as for `zone`.
+   */
+kind serviceDefinition(
+  name: string,
+  ports: [string] = [],
+  protocols: [string] = [],
+  includes: [string] = [],
+  description: string? = none,
+  reload: bool = true,
+)
+  probe = sh"""
+    eval $prologue
+    echo "state $$state"
+    saved --info-service=$name 2>/dev/null | while IFS= read -r line; do
+      echo "saved $$line"
+    done
+    echo "description $$(saved --service=$name --get-description 2>/dev/null)"
+    [ "$$state" = 0 ] || exit 0
+    firewall-cmd --info-service=$name 2>/dev/null |
+      while IFS= read -r line; do echo "running $$line"; done
+    """
+  val permanent = tagged(probe.stdout, "saved")
+  val running = tagged(probe.stdout, "running")
+  val described = tagged(probe.stdout, "description").mkString(" ").trim()
+  // `firewall-cmd` cannot set an empty one, so none leaves what there is.
+  val about = description.orElse(described)
+  val watched = reload && tagged(probe.stdout, "state") == ["0"]
+  val wanted = [ports.map(p -> portOf(p)), protocols, includes].map(
+    xs -> xs.unique().sort(),
+  )
+  val saved = ["ports", "protocols", "includes"].map(f -> field(permanent, f))
+  val loaded = ["ports", "protocols", "includes"].map(f -> field(running, f))
+  val same = permanent != [] && saved == wanted && described == about
+  ok = same && (!watched || running != [] && loaded == wanted)
+  exists = permanent != [] || watched && running != []
+  val options = ["port", "protocol", "include"]
+  val drop = options.zip(saved)
+    .map((option, xs) -> xs.map(x -> "--remove-$option=$x"))
+    .flatten()
+  val add = options.zip(wanted)
+    .map((option, xs) -> xs.map(x -> "--add-$option=$x"))
+    .flatten()
+  val steps = if permanent == [] then ["--new-service=$name"] else []
+  val stale = if watched then "yes" else ""
+  val fields = [name] + wanted.map(xs -> xs.mkString(" "))
+  apply = sh"""
+    eval "$$(cat)"
+    admit change "" service=${fields.mkString("|")}
+    for step in $steps; do saved "$$step" >/dev/null || exit; done
+    for step in $drop $add; do
+      saved --service=$name "$$step" >/dev/null || exit
+    done
+    [ $about = $described ] ||
+      saved --service=$name --set-description=$about >/dev/null || exit
+    [ -n $stale ] || exit 0
+    admit load "" && firewall-cmd --reload >/dev/null
+    """.stdin(library)
+  remove = sh"""
+    eval "$$(cat)"
+    admit change "" service=$name
+    if saved --info-service=$name >/dev/null 2>&1; then
+      saved --delete-service=$name >/dev/null || exit
+    fi
+    [ -n $stale ] || exit 0
+    admit load "" && firewall-cmd --reload >/dev/null
+    """.stdin(library)
+  val what = wanted.flatten().mkString(", ")
+  show =
+    if permanent == [] then "create ($what)"
+    else if saved != wanted then "change to $what"
+    else if described != about then "describe as \"$about\""
+    else "load into the running configuration"
+
+/* The zones and services of the permanent configuration loaded into the
+   running one, by one reload where they differ. It goes after `zone` and
+   `serviceDefinition` resources with `reload = false` and before the rules
+   that name them. A stopped daemon has nothing to reload. The action
+   `reload` reloads whatever differs, for a trigger on something else.
+   */
+kind loaded(what: string)
+  /* A service is compared where the host has a definition of its own, in
+     /etc/firewalld/services, and by name where only one side knows it.
+     */
+  probe = sh"""
+    eval $prologue
+    [ "$$state" = 0 ] || exit 0
+    zones() {
+      while IFS= read -r line; do
+        case $$line in
+          "  target:"*) echo "$$1 zone $$zone$${line#  target:}" ;;
+          " "* | "\t"* | "") ;;
+          *) zone=$${line%% *} ;;
+        esac
+      done
+    }
+    firewall-cmd --permanent --list-all-zones | zones saved
+    firewall-cmd --list-all-zones | zones running
+    was=$$(firewall-cmd --get-services)
+    now=$$(firewall-cmd --permanent --get-services)
+    for s in $$now; do
+      case " $$was " in *" $$s "*) ;; *) echo "saved service $$s" ;; esac
+    done
+    for s in $$was; do
+      case " $$now " in *" $$s "*) ;; *) echo "running service $$s" ;; esac
+    done
+    for file in /etc/firewalld/services/*.xml; do
+      [ -e "$$file" ] || continue
+      s=$${file##*/}
+      s=$${s%.xml}
+      echo "saved service $$s" \
+        $$(firewall-cmd --permanent --info-service="$$s" 2>/dev/null)
+      echo "running service $$s" \
+        $$(firewall-cmd --info-service="$$s" 2>/dev/null)
+    done
+    """
+  val saved = tagged(probe.stdout, "saved")
+  val running = tagged(probe.stdout, "running")
+  val unlike = saved.filter(l -> !running.contains(l))
+    + running.filter(l -> !saved.contains(l))
+  // The first two words of each line, `zone web` or `service myapp`.
+  val differing = unlike.map(l -> l.find(re"^\S+ \S+").orElse(l)).unique()
+  ok = differing == []
+  val reloading = sh"""
+    eval "$$(cat)"
+    [ "$$state" = 0 ] || exit 0
+    admit load "" && firewall-cmd --reload >/dev/null
+    """.stdin(library)
+  apply = reloading
+  action reload = reloading
+  show = "reload for ${differing.mkString(", ")}"
+
+/* The check before a stopped firewalld is started: the permanent
+   configuration lets in the SSH login fettle works through. It changes
+   nothing. Where the login would be shut out it fails, and a
+   `service "firewalld"` that comes `after` it is not started.
+   */
+kind loginOpen(what: string)
+  probe = sh"""
+    eval "$$(cat)"
+    [ "$$state" = 0 ] || admit load ""
+    """.stdin(library)
+  val open = probe.exit == 0
+  ok = open
+  apply = sh"""
+    eval "$$(cat)"
+    admit load ""
+    """.stdin(library)
+  show = "check that the rules let this login in"

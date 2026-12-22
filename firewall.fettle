@@ -1,0 +1,111 @@
+/* The firewall of a host: firewalld installed, its zones and services
+   defined, the rules that let traffic in, and the daemon started, in that
+   order, so SSH is let in before anything is refused.
+   */
+
+/* A zone beside the default one, for `firewall`: the traffic of its
+   `sources` and `interfaces` meets its rules, `allowed` as the role's own.
+   */
+data ZoneRules(
+  name: string,
+  sources: [string] = [],
+  interfaces: [string] = [],
+  allowed: [string] = [],
+  target: string = "default",
+  masquerade: bool = false,
+  description: string? = none,
+)
+
+// A service of the host's own, for `allowed` to name.
+data ServicePorts(name: string, ports: [string], description: string? = none)
+
+/* `allowed` and `closed` hold firewalld's service names (`https`) and ports
+   (`8080/tcp`): what holds a `/` is a port. Both are rules of `zone`, which
+   is made the default zone. `ssh` is the rule that keeps the SSH session
+   fettle works through open, added first; `none` leaves SSH to `allowed`.
+   With `present = false` firewalld is stopped and disabled, its package and
+   its configuration left on the host.
+   */
+role firewall(
+  allowed: [string] = [],
+  closed: [string] = [],
+  ssh: string? = "ssh",
+  zone: string = "public",
+  zones: [ZoneRules] = [],
+  services: [ServicePorts] = [],
+  present: bool = true,
+)
+  if present
+    /* Debian and Ubuntu start a service as its package is installed, before
+       any rule could be added: a masked one is not started. The service
+       below takes the mask away.
+       */
+    if host.distro is Debian(_) | Ubuntu(_) && !host.hasPackage("firewalld")
+      command "keep firewalld stopped while it is installed"
+        run = cmd"systemctl mask firewalld.service"
+        creates = "/etc/systemd/system/firewalld.service"
+    /* firewalld reads /etc/protocols, which Debian's package of it does not
+       ask for and a minimal image lacks.
+       */
+    if host.distro is Debian(_) | Ubuntu(_)
+      package "netbase"
+    package "firewalld"
+
+    for s in services
+      serviceDefinition s.name
+        ports = s.ports
+        description = s.description
+        reload = false
+    for z in zones
+      zone z.name
+        target = z.target
+        description = z.description
+        reload = false
+    loaded "definitions"
+
+    val rules = match ssh
+      none -> allowed
+      rule -> [rule] + allowed
+    allow(rules, zone)
+    for z in zones
+      allow(z.allowed, z.name)
+      if z.masquerade
+        masquerade z.name
+      for s in z.sources
+        zoneSource s
+          zone = z.name
+      for i in z.interfaces
+        zoneInterface i
+          zone = z.name
+    defaultZone zone
+
+    for entry in closed.unique()
+      if entry.contains("/")
+        allowPort entry
+          zone = zone
+          present = false
+      else
+        allowService entry
+          zone = zone
+          present = false
+
+    val login = loginOpen "ssh"
+    service "firewalld"
+      running = true
+      enabled = true
+      masked = false
+      after login
+  else
+    service "firewalld"
+      running = false
+      enabled = false
+
+/* Services and ports let in through a zone. */
+private role allow(entries: [string], into: string)
+  for entry in entries.unique()
+    if entry.contains("/")
+      allowPort entry
+        zone = into
+    else
+      allowService entry
+        zone = into

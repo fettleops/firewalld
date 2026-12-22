@@ -1,0 +1,101 @@
+/* The start of every script in kinds.fettle: `saved` runs an option on the
+   permanent configuration, through the daemon when it runs and with
+   `firewall-offline-cmd`, which writes the same files, when it does not.
+   `$state` is 0 for a running daemon and 252 for a stopped one. A host
+   without firewalld ends the script with the shell's own status for a
+   program it lacks, which fettle reads as one still to install; any other
+   answer (a daemon that hangs or failed) ends it with firewalld's words.
+
+   `admit` runs the check in login.fettle on the changes it is given, and
+   ends the script when the check refuses.
+   */
+private val prologue = """
+  firewall-cmd --state >/dev/null 2>&1
+  state=$$?
+  case $$state in
+    0) saved() { firewall-cmd --permanent "$$@"; } ;;
+    252) saved() { firewall-offline-cmd "$$@"; } ;;
+    127) firewall-cmd --state; exit 127 ;;
+    *) firewall-cmd --state >&2; exit 1 ;;
+  esac
+  admit() {
+    python=$$(head -n 1 "$$(command -v firewall-cmd)")
+    $${python#??} -c "$$check" "$$state" "$$@" || exit 1
+  }
+  """
+
+/* What a script that changes something runs first, `eval "$$(cat)"`: the
+   prologue and the check. They reach it on standard input, so the command a
+   failed resource is reported with is its own few lines.
+   */
+private val library = "$prologue\ncheck=${loginCheck.shellQuote()}\n"
+
+/* One change to a zone, `add-service=https` say, made to the permanent
+   configuration and then to the running one, so neither waits for a reload.
+   firewalld answers a change that is there already with a warning, not an
+   error, so a rule in only one of the two is put in the other.
+   */
+private changed(zone: string, changes: [string]) -> Command = sh"""
+  eval "$$(cat)"
+  admit change $zone $changes
+  for change in $changes; do
+    saved --zone=$zone "--$$change" >/dev/null || exit
+    [ "$$state" != 0 ] ||
+      firewall-cmd --zone=$zone "--$$change" >/dev/null || exit
+  done
+  """.stdin(library)
+
+/* Whether `item`, `service=https` say, is in the zone: `query` and the exit
+   status firewalld answers with for each of the two configurations.
+   */
+private asked(zone: string, item: string) -> Command = sh"""
+  eval $prologue
+  saved --zone=$zone --query-$item
+  answer=$$?
+  echo "saved $$answer"
+  if [ "$$state" = 0 ]; then
+    firewall-cmd --zone=$zone --query-$item
+    answer=$$?
+  fi
+  echo "running $$answer"
+  """
+
+/* The lines of a probe's output that start with `tag `, without the tag. */
+private tagged(out: string, tag: string) -> [string] = out.splitLines()
+  .filter(l -> l.startsWith("$tag "))
+  .map(l -> l.replaceAll(re"^\w+ ", ""))
+
+/* Which of the two configurations hold something. A daemon that does not
+   run has no running configuration to differ.
+   */
+private data Place
+  Both
+  OnlyPermanent
+  OnlyRunning
+  Nowhere
+
+private placeOf(permanent: bool, running: bool) -> Place =
+  if permanent && running then Both
+  else if permanent then OnlyPermanent
+  else if running then OnlyRunning
+  else Nowhere
+
+/* What `asked` found. firewalld's status is 0 for yes and 1 for no; a zone
+   (112) or a service (101) it does not know yet holds nothing. Any other
+   status is a value it cannot read, and the resource stops with its words.
+   */
+private place(out: string, err: string) -> Place = placeOf(
+  holds(tagged(out, "saved").get(0).orElse(""), err),
+  holds(tagged(out, "running").get(0).orElse(""), err),
+)
+
+private holds(status: string, err: string) -> bool = match status
+  "0" -> true
+  "1" | "101" | "112" -> false
+  _ -> fail "firewalld does not answer: ${err.trim()}"
+
+// The plan's words for bringing something to both configurations.
+private shown(at: Place, added: string) -> string = match at
+  OnlyPermanent -> "$added (now only in the permanent configuration)"
+  OnlyRunning -> "$added (now only in the running configuration)"
+  _ -> added

@@ -1,0 +1,6 @@
+package {
+  name = "firewalld"
+  description = "The firewalld firewall: zones, services, ports, rich rules"
+  license = "ISC"
+  fettle = "0.0.8"
+}

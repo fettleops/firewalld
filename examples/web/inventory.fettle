@@ -1,0 +1,24 @@
+import firewalld.{allowService, firewall, ZoneRules}
+
+/* The web server opens its own services, beside the firewall role's. */
+role webServer()
+  package "nginx"
+  allowService "http"
+  allowService "https"
+
+group web
+  host web1 at "203.0.113.10"
+
+apply web as h ->
+  firewall(
+    closed = ["cockpit", "mdns"],
+    // The monitoring network reaches the Prometheus node exporter.
+    zones = [
+      ZoneRules(
+        "monitoring",
+        sources = ["10.0.0.0/8"],
+        allowed = ["9100/tcp"],
+      ),
+    ],
+  )
+  webServer()
